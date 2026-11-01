@@ -1864,7 +1864,8 @@
   },
   "acceptedAdditionalCatalog": {
     "tests/sql/candidates/workspace-rows-durable-attempts-v2.sql": "f923eb5ee6cff82d078f7b2d53c78bff713344d4776aebb2b33625a104c4f5ee",
-    "tests/sql/candidates/workspace-rows-resource-reclamation.sql": "f314e666281df44c6096fcad3c78dd25ee6061868c0f67be1cd002b97215656f"
+    "tests/sql/candidates/workspace-rows-resource-reclamation.sql": "f314e666281df44c6096fcad3c78dd25ee6061868c0f67be1cd002b97215656f",
+    "tests/sql/candidates/workspace-rows-large-allocator.sql": "0c16eff232d3fd5f06ade4fbe93aa27feeba2689c7974fc456014adfd0538c6f"
   },
   "preservedPairSources": {
     "tests/sql/integrated-pair-harness.mjs": "25b2315fd05ddc82cd09e2b2e69b2618a3007abeb16c00e2eb2baf58d02bd605",

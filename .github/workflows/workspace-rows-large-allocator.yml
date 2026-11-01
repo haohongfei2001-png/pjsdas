@@ -1,0 +1,113 @@
+name: Large allocator private SQL mechanism
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/workspace-rows-large-allocator.yml'
+      - 'tests/sql/**'
+      - 'tests/fixtures/**'
+      - 'tests/workspaceRowsLargeAllocator.test.ts'
+      - 'supabase/migrations/**'
+      - 'docs/engineering/workspace-rows-large-allocator-contract.md'
+permissions:
+  contents: read
+jobs:
+  isolated-native-mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: synthetic-fixture-only
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/sql/package-lock.json
+      - run: npm ci --prefix tests/sql
+      - name: Run exact-source owner-only mechanism inside isolated PostgreSQL
+        env:
+          FIXTURE_CONTAINER: ${{ job.services.postgres.id }}
+          TA_V2_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/ta-large-allocator-evidence"
+          mkdir "$evidence"
+          export TA_V2_SOURCE_COMMIT="$(git rev-parse HEAD)"
+          export TA_V2_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')"
+          manifest_sha=$(node tests/sql/workspace-rows-durable-v2-source.mjs --manifest "$evidence/source-manifest.json")
+          [[ "$manifest_sha" =~ ^[0-9a-f]{64}$ ]]
+          work=$(docker exec --user postgres "$FIXTURE_CONTAINER" mktemp -d /tmp/ta-allocator-ci.XXXXXX)
+          [[ "$work" =~ ^/tmp/ta-allocator-ci\.[A-Za-z0-9]+$ ]]
+          native=NOT_RUN
+          finish() {
+            rc=$?
+            trap - EXIT
+            set +e
+            if docker exec --user postgres "$FIXTURE_CONTAINER" test -f "$work/evidence/result.json"; then
+              docker cp "$FIXTURE_CONTAINER:$work/evidence/result.json" "$evidence/result.json" || rc=74
+            elif [[ "$native" = PASS ]]; then
+              rc=74
+            fi
+            docker exec --user postgres "$FIXTURE_CONTAINER" rm -rf -- "$work"
+            cleanup_rc=$?
+            [[ "$cleanup_rc" = 0 ]] || rc=75
+            rm -f -- "$RUNNER_TEMP/ta-large-allocator-private.log" "$RUNNER_TEMP/ta-large-allocator-source-files"
+            private_cleanup_rc=$?
+            [[ "$private_cleanup_rc" = 0 ]] || rc=76
+            node --input-type=module - "$native" "$cleanup_rc" "$private_cleanup_rc" "$rc" "$manifest_sha" <<'JS' > "$evidence/gate-state.json"
+          const [native, cleanup, privateCleanup, exitCode, manifestSha256] = process.argv.slice(2)
+          console.log(JSON.stringify({contract:'ta-large-allocator-ci-v1',checkoutCommit:process.env.TA_V2_SOURCE_COMMIT,checkoutTree:process.env.TA_V2_SOURCE_TREE,prHead:process.env.TA_V2_PR_HEAD_SHA,manifestSha256,native,ownedWorkRemoved:cleanup==='0',privateLogsRemoved:privateCleanup==='0',exitCode:Number(exitCode),applicationConnected:false,productionReady:false},null,2))
+          JS
+            [[ "$?" = 0 ]] || rc=77
+            exit "$rc"
+          }
+          trap finish EXIT
+          # The existing disposable service only. No production URL/role/secret.
+          docker exec --user postgres "$FIXTURE_CONTAINER" psql -v ON_ERROR_STOP=1 -U postgres -d postgres \
+            -c 'create role anon nologin;create role authenticated nologin;create role service_role nologin bypassrls'
+          docker exec --user postgres "$FIXTURE_CONTAINER" mkdir "$work/bin" "$work/evidence"
+          docker cp "$(readlink -f "$(command -v node)")" "$FIXTURE_CONTAINER:$work/bin/node"
+          # Tracked source allowlist + locked test dependencies only, no Git,
+          # ambient env, checkout credentials, raw logs or filesystem mounts.
+          git ls-files -z -- api/workspace.ts gateway src supabase/migrations tests/sql tests/fixtures \
+            package.json package-lock.json tsconfig.json tsconfig.app.json tsconfig.node.json > "$RUNNER_TEMP/ta-large-allocator-source-files"
+          tar --null -T "$RUNNER_TEMP/ta-large-allocator-source-files" -cf - tests/sql/node_modules | \
+            docker exec --user postgres -i "$FIXTURE_CONTAINER" tar --no-same-owner -xf - -C "$work"
+          docker exec --user postgres -i "$FIXTURE_CONTAINER" sh -c 'umask 077; cat > "$1"' sh "$work/source-manifest.json" < "$evidence/source-manifest.json"
+          docker exec --user postgres "$FIXTURE_CONTAINER" "$work/bin/node" --version
+          if docker exec --user postgres --workdir "$work" "$FIXTURE_CONTAINER" \
+            env -i HOME="$work" LANG=C.UTF-8 PATH="$work/bin:/usr/local/bin:/usr/bin:/bin" \
+            TA_ROW_DATABASE_URL=postgres://postgres:synthetic-fixture-only@127.0.0.1:5432/postgres \
+            TA_ALLOCATOR_VALIDATION_WINDOW=synthetic-owned-fixture TA_ALLOCATOR_RESULT="$work/evidence/result.json" \
+            TA_V2_SOURCE_MANIFEST="$work/source-manifest.json" TA_V2_SOURCE_MANIFEST_SHA256="$manifest_sha" \
+            TA_V2_SOURCE_COMMIT="$TA_V2_SOURCE_COMMIT" TA_V2_SOURCE_TREE="$TA_V2_SOURCE_TREE" TA_V2_PR_HEAD_SHA="$TA_V2_PR_HEAD_SHA" \
+            node tests/sql/workspace-rows-large-allocator-check.mjs --postgres \
+            > "$RUNNER_TEMP/ta-large-allocator-private.log" 2>&1; then
+            native=PASS
+            echo 'Private native allocator mechanism passed; no application or production activation'
+          else
+            rc=$?; native=FAIL
+            echo 'Private native allocator mechanism failed; sanitized result retained, no retry'
+            exit "$rc"
+          fi
+      - name: Upload sanitized exact-source allocator evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: large-allocator-private-native
+          path: |
+            ${{ runner.temp }}/ta-large-allocator-evidence/source-manifest.json
+            ${{ runner.temp }}/ta-large-allocator-evidence/result.json
+            ${{ runner.temp }}/ta-large-allocator-evidence/gate-state.json
+          if-no-files-found: ignore
+          retention-days: 7
